@@ -18,13 +18,10 @@ class BulkRowDeserializer extends JsonDeserializer<IpGeoResponse> {
     public IpGeoResponse deserialize(JsonParser parser, DeserializationContext context) throws IOException {
         ObjectCodec codec = parser.getCodec();
         JsonNode row = codec.readTree(parser);
-        if (row.has("data")) {
-            return codec.treeToValue(row, IpGeoResponse.class);
+        IpGeoResponse response = codec.treeToValue(row, IpGeoResponse.class);
+        if (!row.has("data")) {
+            response.setData(codec.treeToValue(row, IpGeoResponse.GeoData.class));
         }
-        IpGeoResponse response = new IpGeoResponse();
-        response.setSuccess(row.path("success").asBoolean(false));
-        response.setMessage(row.hasNonNull("message") ? row.get("message").asText() : null);
-        response.setData(codec.treeToValue(row, IpGeoResponse.GeoData.class));
         return response;
     }
 }

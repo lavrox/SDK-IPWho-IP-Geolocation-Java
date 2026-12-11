@@ -14,6 +14,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -31,8 +34,8 @@ class IpWhoClientTest {
     private final List<String> targets = new ArrayList<>();
     private final List<String> authorizations = new ArrayList<>();
     private final List<String> userAgents = new ArrayList<>();
-    private int status;
-    private String body;
+    private volatile int status;
+    private volatile String body;
 
     @BeforeEach
     void start() throws IOException {
@@ -85,7 +88,7 @@ class IpWhoClientTest {
         assertEquals(3, targets.size());
         for (int i = 0; i < targets.size(); i++) {
             assertEquals("Bearer " + KEY, authorizations.get(i));
-            assertEquals("ipwho-java-sdk/1.0.0", userAgents.get(i));
+            assertEquals("ipwho-java-sdk/2.0.0", userAgents.get(i));
             assertFalse(targets.get(i).contains(KEY), targets.get(i));
             assertFalse(targets.get(i).toLowerCase().contains("apikey"), targets.get(i));
         }
@@ -177,5 +180,144 @@ class IpWhoClientTest {
                 () -> new IpWhoClient("sk.secret_part\nmore"));
         assertFalse(error.getMessage().contains("secret_part"));
         assertThrows(IllegalArgumentException.class, () -> new IpWhoClient("  \n"));
+    }
+
+    @Test
+    void reportsJsonFailuresEvenWhenCsvOrXmlWasRequested() {
+        reply(200, "{\"success\":false,\"error\":\"quota_exhausted\",\"message\":\"Daily quota reached\"}");
+        IpWhoException csv = assertThrows(IpWhoException.class,
+                () -> client.lookup("8.8.8.8", "csv", null));
+        IpWhoException xml = assertThrows(IpWhoException.class, () -> client.me("xml", null));
+        for (IpWhoException error : List.of(csv, xml)) {
+            assertEquals(200, error.getStatusCode());
+            assertTrue(error.getMessage().contains("quota_exhausted"));
+            assertTrue(error.getMessage().contains("Daily quota reached"));
+        }
+
+        reply(200, "<response><success>true</success></response>");
+        assertEquals("<response><success>true</success></response>",
+                client.lookup("8.8.8.8", "xml", null).getData().getIp());
+        reply(200, "data.ip,success\r\n8.8.8.8,true\r\n");
+        assertEquals("data.ip,success\r\n8.8.8.8,true\r\n", client.me("csv", null).getData().getIp());
+    }
+
+    @Test
+    void gatewayPathAndQuerySurviveEndpointAndOptionJoining() throws IOException {
+        IpWhoClient gateway = clientFor(KEY, url + "/team%2Fedge/v1/?route=a%2Bb&route=b&flag&api%4Bey=" + KEY);
+        gateway.lookup("2001:db8::1", "json", "geoLocation,timezone");
+        gateway.me();
+        reply(200, fixture("bulk"));
+        gateway.bulk(List.of("8.8.8.8", "2001:db8::1", "8.8.8.8"));
+
+        assertEquals(List.of(
+                "/team%2Fedge/v1/ip/2001%3Adb8%3A%3A1?route=a%2Bb&route=b&flag&get=geoLocation%2Ctimezone",
+                "/team%2Fedge/v1/me?route=a%2Bb&route=b&flag",
+                "/team%2Fedge/v1/bulk/8.8.8.8,2001%3Adb8%3A%3A1,8.8.8.8?route=a%2Bb&route=b&flag"
+        ), targets);
+        assertEquals(List.of("Bearer " + KEY, "Bearer " + KEY, "Bearer " + KEY), authorizations);
+    }
+
+    @Test
+    void preservesLegacyRowsAndDuplicateAddressesInResponseOrder() {
+        reply(200, "{\"success\":true,\"data\":{\"responseArray\":["
+                + "{\"success\":true,\"data\":{\"ip\":\"1.1.1.1\",\"currency\":null}},"
+                + "{\"success\":false,\"ip\":\"8.8.8.8\",\"message\":\"quota\",\"error\":\"rate_limit_exceeded\"},"
+                + "{\"success\":true,\"ip\":\"1.1.1.1\"}]}}");
+        List<IpGeoResponse> rows = client.bulk(List.of("1.1.1.1", "1.1.1.1", "8.8.8.8"));
+        assertEquals(List.of("1.1.1.1", "8.8.8.8", "1.1.1.1"),
+                rows.stream().map(row -> row.getData().getIp()).collect(Collectors.toList()));
+        assertNull(rows.get(0).getData().getCurrency());
+        assertFalse(rows.get(1).isSuccess());
+        assertEquals("quota", rows.get(1).getMessage());
+        assertEquals("rate_limit_exceeded", rows.get(1).getError());
+        assertNull(rows.get(0).getError());
+    }
+
+    @Test
+    void reportApiFailureCodesForTypedLookupAndBulk() {
+        reply(200, "{\"success\":false,\"error\":\"permission_denied\"}");
+        assertEquals("permission_denied",
+                assertThrows(IpWhoException.class, () -> client.lookup("8.8.8.8")).getMessage());
+        assertEquals("permission_denied",
+                assertThrows(IpWhoException.class, () -> client.bulk(List.of("8.8.8.8"))).getMessage());
+    }
+
+    @Test
+    void rejectsMalformedAndNullJsonWithoutExposingCredentials() {
+        for (String badBody : List.of("null", "{\"success\":true}junk", KEY)) {
+            reply(200, badBody);
+            IpWhoException single = assertThrows(IpWhoException.class, client::me);
+            IpWhoException bulk = assertThrows(IpWhoException.class, () -> client.bulk(List.of("8.8.8.8")));
+            for (IpWhoException error : List.of(single, bulk)) {
+                assertFalse(error.toString().contains(KEY));
+                assertFalse(String.valueOf(error.getCause()).contains(KEY));
+            }
+        }
+    }
+
+    @Test
+    void redactsCredentialsEchoedByJsonAndPlainTextErrors() {
+        reply(429, "{\"error\":\"rate_limit_exceeded\",\"message\":\"Rejected " + KEY + "\"}");
+        RateLimitException error = assertThrows(RateLimitException.class, client::me);
+        assertTrue(error.getMessage().contains("rate_limit_exceeded"));
+        assertFalse(error.getMessage().contains(KEY));
+        reply(503, "Gateway echoed " + KEY);
+        assertFalse(assertThrows(IpWhoException.class, client::me).getMessage().contains(KEY));
+    }
+
+    @Test
+    void timeoutCoversAnIncompleteResponseBody() {
+        server.createContext("/slow/me", exchange -> {
+            byte[] bytes = "{\"success\":true,\"data\":{}}".getBytes(StandardCharsets.UTF_8);
+            try {
+                exchange.sendResponseHeaders(200, bytes.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(bytes, 0, 1);
+                    out.flush();
+                    Thread.sleep(1500);
+                    out.write(bytes, 1, bytes.length - 1);
+                }
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        IpWhoClient shortTimeout = new IpWhoClient(KEY, url + "/slow",
+                HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build(), Duration.ofMillis(400));
+        IpWhoException error = assertThrows(IpWhoException.class, shortTimeout::me);
+        assertTrue(error.getCause() instanceof java.net.http.HttpTimeoutException);
+    }
+
+    @Test
+    void interruptionRestoresTheCallingThreadsInterruptFlag() throws Exception {
+        CountDownLatch requestArrived = new CountDownLatch(1);
+        CountDownLatch releaseHandler = new CountDownLatch(1);
+        server.createContext("/wait/me", exchange -> {
+            requestArrived.countDown();
+            try {
+                releaseHandler.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        IpWhoClient waiting = clientFor(KEY, url + "/wait");
+        FutureTask<Boolean> call = new FutureTask<>(() -> {
+            IpWhoException error = assertThrows(IpWhoException.class, waiting::me);
+            assertTrue(error.getCause() instanceof InterruptedException);
+            return Thread.currentThread().isInterrupted();
+        });
+        Thread thread = new Thread(call, "ipwho-interruption-test");
+        thread.setDaemon(true);
+        thread.start();
+        try {
+            assertTrue(requestArrived.await(5, TimeUnit.SECONDS));
+            thread.interrupt();
+            assertTrue(call.get(2, TimeUnit.SECONDS));
+        } finally {
+            releaseHandler.countDown();
+        }
     }
 }

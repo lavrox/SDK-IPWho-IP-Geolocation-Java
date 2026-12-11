@@ -15,23 +15,31 @@ Open a free [Lavrox](https://lavrox.com) account to get an API key for [IPWho](h
 
 ## Installation
 
+Use these coordinates once 2.0.0 is published to Maven Central.
+
 Maven:
 
 ```xml
 <dependency>
     <groupId>com.lavrox</groupId>
     <artifactId>ipwho</artifactId>
-    <version>1.0.0</version>
+    <version>2.0.0</version>
 </dependency>
 ```
 
-Gradle: `implementation("com.lavrox:ipwho:1.0.0")`
+Gradle: `implementation("com.lavrox:ipwho:2.0.0")`
 
 Java 11+. HTTP uses Java's built-in `HttpClient`; the one library dependency is Jackson (`jackson-databind`), which reads the JSON. Package: `com.ipwho`.
 
 ## Quick Start
 
 ```java
+import com.ipwho.IpGeoResponse;
+import com.ipwho.IpWhoClient;
+import java.util.Arrays;
+import java.util.List;
+
+// Inside a method
 IpWhoClient client = new IpWhoClient(System.getenv("IPWHO_API_KEY"));
 
 IpGeoResponse resp = client.lookup("8.8.8.8");          // GET /ip/{ip}
@@ -116,22 +124,38 @@ for (IpGeoResponse row : client.bulk(Arrays.asList("8.8.8.8", "1.1.1.1"))) {
     if (row.isSuccess()) {
         System.out.println(row.getData().getIp() + " " + row.getData().getGeoLocation().getCountry());
     } else {
-        System.out.println(row.getData().getIp() + " " + row.getMessage());
+        System.out.println((row.getData() == null ? "" : row.getData().getIp() + " ")
+                + row.getMessage() + " (" + row.getError() + ")");
     }
 }
 ```
 
-Overloads: `lookup(ip, format, fields)`, `me(format, fields)` (`json`/`xml`/`csv`).
+Use `lookup(ip, format, fields)` to request JSON, CSV or XML. Successful CSV and XML bodies are available as text from `response.getData().getIp()`. A JSON failure envelope raises an exception even when CSV or XML was requested. The SDK keeps `me(format, fields)` for gateways that support those options. The public IPWho format reference lists CSV and XML for single-IP lookups.
 
 ## API Reference
 
 ### `new IpWhoClient(String apiKey)`
 
-Also `IpWhoClient(apiKey, baseUrl, httpClient)` with a `java.net.http.HttpClient`, and `IpWhoClient(apiKey, baseUrl, httpClient, requestTimeout)`. Each request times out after 30 seconds by default. Empty key → `IllegalArgumentException`. The key is sent as `Authorization: Bearer`.
+Also `IpWhoClient(apiKey, baseUrl, httpClient)` with a `java.net.http.HttpClient`, and `IpWhoClient(apiKey, baseUrl, httpClient, requestTimeout)`. The default request timeout is 30 seconds, including reading the response body. An empty key raises `IllegalArgumentException`. Requests send the key with `Authorization: Bearer`.
+
+### Upgrading from 1.0.0
+
+Replace the `OkHttpClient` constructor argument with a `java.net.http.HttpClient` and recompile applications that used that constructor. Set the connect timeout on the HTTP client and pass a separate complete-response timeout to the SDK if needed. The default client does not follow redirects. Java 11 remains the minimum. Applications that use OkHttp elsewhere must declare it directly.
+
+```java
+java.net.http.HttpClient http = java.net.http.HttpClient.newBuilder()
+        .connectTimeout(java.time.Duration.ofSeconds(10))
+        .build();
+IpWhoClient gatewayClient = new IpWhoClient(
+        System.getenv("IPWHO_API_KEY"), "https://gateway.example/ipwho/v1?route=public",
+        http, java.time.Duration.ofSeconds(30));
+```
+
+Custom gateways must accept or forward the Bearer header. Replace any query-only authentication configuration before upgrading. Requests append the SDK endpoint to the gateway path and preserve routing query parameters. The SDK removes any `apiKey` parameter from the gateway URL. Use the lookup overloads for format and field options.
 
 ### Errors
 
-`NotFoundException` (404), `RateLimitException` (429), `IpWhoException`.
+`NotFoundException` represents HTTP 404 and `RateLimitException` represents HTTP 429. Other HTTP failures, JSON failure envelopes and request failures raise `IpWhoException`. Error diagnostics include an API code when supplied. A successful bulk request returns rows in response order, including duplicate IPs and failed rows. Check `isSuccess()` and read `getMessage()` and `getError()` for a failed row. The error code can be null.
 
 ## Type Definitions
 
@@ -150,7 +174,7 @@ Jackson maps mixed wire keys (`postal_Code`, `flag_Icon`, `isVpn`).
 ## Troubleshooting
 
 - Key: [ipwho.org](https://www.ipwho.org).
-- HTTP 403: SDK sends `ipwho-java-sdk/1.0.0`.
+- HTTP 403: SDK sends `ipwho-java-sdk/2.0.0`.
 - Null nested objects on some IPs.
 
 ## Testing
@@ -162,6 +186,12 @@ Jackson maps mixed wire keys (`postal_Code`, `flag_Icon`, `isVpn`).
 These tests need no API key: they run against a local stand-in server. `examples/TestMain.java` is a live check, which uses lookups from your quota. Run it with `IPWHO_API_KEY` set and the library and Jackson on the classpath.
 
 ## Changelog
+
+### v2.0.0
+
+- Fixed flat bulk result decoding and retained support for legacy nested rows.
+- Migrated to Java's `HttpClient` and Bearer-header authentication. The custom transport constructor and query-only gateway configuration require migration.
+- Fixed CSV and XML failure detection, gateway URL joining, response-body timeouts and credential redaction in SDK errors.
 
 ### v1.0.0
 
