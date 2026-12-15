@@ -1,26 +1,37 @@
 package com.ipwho;
 
-import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
-import okhttp3.HttpUrl;
-
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
-import java.util.Objects;
+import java.util.StringJoiner;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
 
 public class IpWhoClient {
     private static final String DEFAULT_BASE_URL = "https://api.ipwho.org";
-    private static final String VERSION = "1.0.0";
+    private static final String VERSION = "2.0.0";
+    private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
 
     private final String apiKey;
-    private final String baseUrl;
-    private final OkHttpClient httpClient;
+    private final URI baseUri;
+    private final HttpClient httpClient;
+    private final Duration requestTimeout;
     private final ObjectMapper objectMapper;
 
     /**
@@ -29,29 +40,55 @@ public class IpWhoClient {
      * @param apiKey Your IPWho API key (required).
      */
     public IpWhoClient(String apiKey) {
-        this(apiKey, DEFAULT_BASE_URL, new OkHttpClient.Builder()
-                .connectTimeout(30, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .writeTimeout(30, TimeUnit.SECONDS)
+        this(apiKey, DEFAULT_BASE_URL, HttpClient.newBuilder()
+                .connectTimeout(DEFAULT_TIMEOUT)
                 .build());
     }
 
     /**
      * Creates a new IPWho API client with custom base URL and HTTP client.
+     * Each request times out after 30 seconds.
      *
      * @param apiKey     Your IPWho API key.
      * @param baseUrl    Override the API base URL.
-     * @param httpClient Custom OkHttpClient instance.
+     * @param httpClient Custom {@link HttpClient}, for example to use a proxy.
      */
-    public IpWhoClient(String apiKey, String baseUrl, OkHttpClient httpClient) {
-        if (apiKey == null || apiKey.isEmpty()) {
+    public IpWhoClient(String apiKey, String baseUrl, HttpClient httpClient) {
+        this(apiKey, baseUrl, httpClient, DEFAULT_TIMEOUT);
+    }
+
+    /**
+     * Creates a new IPWho API client with a custom request timeout.
+     *
+     * @param apiKey         Your IPWho API key.
+     * @param baseUrl        Override the API base URL.
+     * @param httpClient     Custom {@link HttpClient}.
+     * @param requestTimeout How long to wait for each complete response.
+     */
+    public IpWhoClient(String apiKey, String baseUrl, HttpClient httpClient, Duration requestTimeout) {
+        String key = apiKey == null ? "" : apiKey.strip();
+        if (key.isEmpty()) {
             throw new IllegalArgumentException("apiKey is required");
         }
-        this.apiKey = apiKey;
-        this.baseUrl = baseUrl.replaceAll("/$", "");
+        // The key is sent in a header. Reject it here, without repeating it,
+        // rather than let the HTTP client quote it in an error message.
+        if (!key.chars().allMatch(c -> c >= ' ' && c <= '~')) {
+            throw new IllegalArgumentException("apiKey contains characters that are not allowed");
+        }
+        this.apiKey = key;
+        try {
+            this.baseUri = URI.create(baseUrl);
+        } catch (IllegalArgumentException | NullPointerException e) {
+            throw new IllegalArgumentException("baseUrl must be an HTTP or HTTPS URL");
+        }
+        if (baseUri.getHost() == null || baseUri.getRawUserInfo() != null ||
+                !("http".equalsIgnoreCase(baseUri.getScheme()) || "https".equalsIgnoreCase(baseUri.getScheme()))) {
+            throw new IllegalArgumentException("baseUrl must be an HTTP or HTTPS URL without user information");
+        }
         this.httpClient = httpClient;
+        this.requestTimeout = requestTimeout;
         this.objectMapper = new ObjectMapper()
-                .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     }
 
     // ── Public API ──────────────────────────────────────────────────
@@ -66,8 +103,7 @@ public class IpWhoClient {
      * @throws IpWhoException on API or transport errors.
      */
     public IpGeoResponse lookup(String ip, String format, String fields) {
-        HttpUrl url = buildUrl("/ip/" + ip, format, fields);
-        return execute(url);
+        return execute(buildUri("/ip/" + encode(ip), format, fields), format);
     }
 
     /**
@@ -85,8 +121,7 @@ public class IpWhoClient {
      * @return IpGeoResponse with the caller's geolocation.
      */
     public IpGeoResponse me(String format, String fields) {
-        HttpUrl url = buildUrl("/me", format, fields);
-        return execute(url);
+        return execute(buildUri("/me", format, fields), format);
     }
 
     /**
@@ -100,118 +135,191 @@ public class IpWhoClient {
      * Perform geolocation lookups for multiple IP addresses.
      *
      * @param ips List of IPv4 or IPv6 addresses.
-     * @return List of IpGeoResponse, one per IP in the same order.
+     * @return List of IpGeoResponse, in the order returned by the API. Check each row's
+     *         {@code isSuccess()}. A failed row can carry an IP, a message and an API error code.
      * @throws IpWhoException on API or transport errors.
      */
     public List<IpGeoResponse> bulk(List<String> ips) {
         if (ips == null || ips.isEmpty()) {
             throw new IllegalArgumentException("ips must not be empty");
         }
-        String bulkParam = String.join(",", ips);
-        HttpUrl url = buildUrl("/bulk/" + bulkParam, null, null);
-        return executeBulk(url);
+        String bulkParam = ips.stream().map(IpWhoClient::encode).collect(Collectors.joining(","));
+        return executeBulk(buildUri("/bulk/" + bulkParam, null, null));
     }
 
     // ── Internal ────────────────────────────────────────────────────
 
-    private HttpUrl buildUrl(String path, String format, String fields) {
-        HttpUrl.Builder builder = Objects.requireNonNull(HttpUrl.parse(baseUrl + path))
-                .newBuilder()
-                .addQueryParameter("apiKey", apiKey);
-        if (format != null && !format.isEmpty() && !"json".equals(format)) {
-            builder.addQueryParameter("format", format);
+    /** The API key is not part of the URL: {@link #send} puts it in a header. */
+    private URI buildUri(String path, String format, String fields) {
+        StringJoiner query = new StringJoiner("&");
+        String baseQuery = baseUri.getRawQuery();
+        if (baseQuery != null && !baseQuery.isEmpty()) {
+            for (String parameter : baseQuery.split("&", -1)) {
+                String name = parameter.split("=", 2)[0];
+                if (!"apiKey".equalsIgnoreCase(URLDecoder.decode(name, StandardCharsets.UTF_8))) {
+                    query.add(parameter);
+                }
+            }
+        }
+        if (isRawFormat(format)) {
+            query.add("format=" + encode(format));
         }
         if (fields != null && !fields.isEmpty()) {
-            builder.addQueryParameter("get", fields);
+            query.add("get=" + encode(fields));
         }
-        return builder.build();
+        String target = baseUri.getScheme() + "://" + baseUri.getRawAuthority()
+                + baseUri.getRawPath().replaceFirst("/$", "") + path;
+        return URI.create(query.length() == 0 ? target : target + "?" + query);
     }
 
-    private IpGeoResponse execute(HttpUrl url) {
-        Request request = new Request.Builder()
-                .url(url)
+    private static String encode(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static boolean isRawFormat(String format) {
+        return format != null && !format.isEmpty() && !"json".equalsIgnoreCase(format);
+    }
+
+    private HttpResponse<String> send(URI uri) {
+        HttpRequest request = HttpRequest.newBuilder(uri)
+                .timeout(requestTimeout)
                 .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + apiKey)
                 .header("User-Agent", "ipwho-java-sdk/" + VERSION)
-                .get()
+                .GET()
                 .build();
-
-        try (Response response = httpClient.newCall(request).execute()) {
-            int statusCode = response.code();
-            String body = response.body() != null ? response.body().string() : "";
-
-            if (statusCode != 200) {
-                throw mapError(statusCode, body);
-            }
-
-            // Non-JSON format
-            String format = url.queryParameter("format");
-            if (format != null && !"json".equals(format)) {
-                IpGeoResponse r = new IpGeoResponse();
-                r.setSuccess(true);
-                IpGeoResponse.GeoData data = new IpGeoResponse.GeoData();
-                data.setIp(body);
-                r.setData(data);
-                return r;
-            }
-
-            IpGeoResponse resp = objectMapper.readValue(body, IpGeoResponse.class);
-            if (!resp.isSuccess()) {
-                throw new IpWhoException(statusCode,
-                        resp.getMessage() != null ? resp.getMessage() : "API returned success=false");
-            }
-            return resp;
-        } catch (IpWhoException e) {
-            throw e;
-        } catch (IOException e) {
-            throw new IpWhoException("Request failed: " + e.getMessage(), e);
-        }
-    }
-
-    private List<IpGeoResponse> executeBulk(HttpUrl url) {
-        Request request = new Request.Builder()
-                .url(url)
-                .header("Accept", "application/json")
-                .header("User-Agent", "ipwho-java-sdk/" + VERSION)
-                .get()
-                .build();
-
-        try (Response response = httpClient.newCall(request).execute()) {
-            int statusCode = response.code();
-            String body = response.body() != null ? response.body().string() : "";
-
-            if (statusCode != 200) {
-                throw mapError(statusCode, body);
-            }
-
-            BulkResponse bulkResp = objectMapper.readValue(body, BulkResponse.class);
-            if (!bulkResp.isSuccess()) {
-                throw new IpWhoException(statusCode, "API returned success=false for bulk request");
-            }
-            if (bulkResp.getData() == null || bulkResp.getData().getResponseArray() == null) {
-                throw new IpWhoException(statusCode, "Bulk response data is null");
-            }
-            return bulkResp.getData().getResponseArray();
-        } catch (IpWhoException e) {
-            throw e;
-        } catch (IOException e) {
-            throw new IpWhoException("Request failed: " + e.getMessage(), e);
-        }
-    }
-
-    private IpWhoException mapError(int statusCode, String body) {
-        String message = "HTTP " + statusCode;
+        CompletableFuture<HttpResponse<String>> exchange =
+                httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         try {
-            ErrorResponse err = objectMapper.readValue(body, ErrorResponse.class);
-            if (err.getMessage() != null && !err.getMessage().isEmpty()) {
-                message = err.getMessage();
+            // HttpRequest.timeout can expire once the headers arrive on older JDKs.
+            // Also bound the wait for the complete body.
+            long nanos = requestTimeout.compareTo(Duration.ofNanos(Long.MAX_VALUE)) >= 0
+                    ? Long.MAX_VALUE : requestTimeout.toNanos();
+            return exchange.get(nanos, TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            exchange.cancel(true);
+            throw new IpWhoException("Request timed out", new HttpTimeoutException("Request timed out"));
+        } catch (InterruptedException e) {
+            exchange.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IpWhoException("Request interrupted", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            StringWriter trace = new StringWriter();
+            cause.printStackTrace(new PrintWriter(trace));
+            if (!trace.toString().equals(redact(trace.toString()))) {
+                throw new IpWhoException("Request failed");
             }
-        } catch (Exception ignored) {
-            if (!body.isEmpty()) message = body;
+            throw new IpWhoException("Request failed: " + cause.getMessage(), cause);
         }
-        switch (statusCode) {
-            case 404: return new NotFoundException(statusCode, message);
-            case 429: return new RateLimitException(statusCode, message);
-            default:  return new IpWhoException(statusCode, message);
+    }
+
+    private IpGeoResponse execute(URI uri, String format) {
+        HttpResponse<String> response = send(uri);
+        int status = response.statusCode();
+        String body = response.body();
+        if (status != 200) {
+            throw httpFailure(status, body);
         }
+
+        if (isRawFormat(format)) {
+            // Some gateways return an API failure envelope even when CSV or XML was requested.
+            JsonNode envelope = body.stripLeading().startsWith("{") ? tryReadJson(body) : null;
+            if (envelope != null && (envelope.path("success").isBoolean() && !envelope.path("success").asBoolean()
+                    || !envelope.has("success") && text(envelope, "error") != null)) {
+                throw apiFailure(status, envelope, "API returned success=false");
+            }
+            IpGeoResponse result = new IpGeoResponse();
+            result.setSuccess(true);
+            IpGeoResponse.GeoData data = new IpGeoResponse.GeoData();
+            data.setIp(body);
+            result.setData(data);
+            return result;
+        }
+
+        return readSuccess(body, IpGeoResponse.class, "API returned success=false");
+    }
+
+    private List<IpGeoResponse> executeBulk(URI uri) {
+        HttpResponse<String> response = send(uri);
+        if (response.statusCode() != 200) {
+            throw httpFailure(response.statusCode(), response.body());
+        }
+
+        BulkResponse bulk = readSuccess(response.body(), BulkResponse.class, "API returned success=false for bulk request");
+        if (bulk.getData() == null || bulk.getData().getResponseArray() == null) {
+            throw new IpWhoException(200, "Bulk response data is null");
+        }
+        List<IpGeoResponse> rows = bulk.getData().getResponseArray();
+        for (IpGeoResponse row : rows) {
+            if (row == null) {
+                throw new IpWhoException(200, "Bulk response contains a null row");
+            }
+            if (!row.isSuccess()) {
+                row.setMessage(redact(row.getMessage()));
+                row.setError(redact(row.getError()));
+            }
+        }
+        return rows;
+    }
+
+    private <T> T readSuccess(String body, Class<T> type, String fallback) {
+        JsonNode envelope = tryReadJson(body);
+        if (envelope == null || !envelope.isObject()) {
+            throw new IpWhoException(200, "Invalid JSON response");
+        }
+        if (!envelope.path("success").asBoolean(false)) {
+            throw apiFailure(200, envelope, fallback);
+        }
+        try {
+            return objectMapper.treeToValue(envelope, type);
+        } catch (IOException e) {
+            // Parser errors can include arbitrary response text, including an echoed credential.
+            throw new IpWhoException(200, "Invalid JSON response");
+        }
+    }
+
+    private JsonNode tryReadJson(String body) {
+        try {
+            return objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(body);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private IpWhoException httpFailure(int status, String body) {
+        JsonNode envelope = tryReadJson(body);
+        String fallback = envelope == null && !body.isBlank() ? body : "HTTP " + status;
+        return apiFailure(status, envelope, fallback);
+    }
+
+    private IpWhoException apiFailure(int status, JsonNode envelope, String fallback) {
+        String message = text(envelope, "message");
+        String code = text(envelope, "error");
+        if (message == null) {
+            message = code == null ? fallback : code;
+        } else if (code != null && !message.equals(code)) {
+            message += " (" + code + ")";
+        }
+        message = redact(message);
+        switch (status) {
+            case 404: return new NotFoundException(status, message);
+            case 429: return new RateLimitException(status, message);
+            default: return new IpWhoException(status, message);
+        }
+    }
+
+    private static String text(JsonNode envelope, String field) {
+        JsonNode value = envelope == null ? null : envelope.get(field);
+        return value != null && value.isTextual() && !value.textValue().isBlank() ? value.textValue() : null;
+    }
+
+    private String redact(String text) {
+        if (text == null) {
+            return null;
+        }
+        return text.replace(apiKey, "[redacted]")
+                .replace(encode(apiKey), "[redacted]")
+                .replace(URLEncoder.encode(apiKey, StandardCharsets.UTF_8), "[redacted]");
     }
 }

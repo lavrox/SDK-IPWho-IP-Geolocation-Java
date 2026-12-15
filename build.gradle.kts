@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.lavrox"
-version = "1.0.0"
+version = "2.0.0"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_11
@@ -14,6 +14,11 @@ java {
 
 tasks.withType<JavaCompile>().configureEach {
     options.release.set(11)
+    options.encoding = "UTF-8"
+}
+
+tasks.withType<Javadoc>().configureEach {
+    (options as StandardJavadocDocletOptions).encoding = "UTF-8"
 }
 
 repositories {
@@ -21,8 +26,14 @@ repositories {
 }
 
 dependencies {
-    api("com.squareup.okhttp3:okhttp:4.12.0")
     api("com.fasterxml.jackson.core:jackson-databind:2.17.0")
+
+    testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 signing {
@@ -32,7 +43,7 @@ signing {
 mavenPublishing {
     publishToMavenCentral()
     signAllPublications()
-    coordinates("com.lavrox", "ipwho", "1.0.0")
+    coordinates(project.group.toString(), "ipwho", project.version.toString())
     pom {
         name.set("IPWho Java SDK")
         description.set("Official Java client for the IPWho IP geolocation API.")

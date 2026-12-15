@@ -15,17 +15,24 @@ public class IpGeoResponse {
     @JsonProperty("message")
     private String message;
 
+    @JsonProperty("error")
+    private String error;
+
     // ── Getters ──────────────────────────────────────────────────────
 
     public boolean isSuccess() { return success; }
     public GeoData getData() { return data; }
     public String getMessage() { return message; }
 
+    /** Returns the API error code when supplied on a failed bulk row. */
+    public String getError() { return error; }
+
     // ── Setters (Jackson) ────────────────────────────────────────────
 
     public void setSuccess(boolean success) { this.success = success; }
     public void setData(GeoData data) { this.data = data; }
     public void setMessage(String message) { this.message = message; }
+    public void setError(String error) { this.error = error; }
 
     // ═══════════════════════════════════════════════════════════════════
     // Nested model classes
